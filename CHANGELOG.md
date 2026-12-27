@@ -292,6 +292,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sounding --max-distance-km` no longer says a point inside the domain lies
   outside it, and MetPy's "Interpolation point out of data bounds" warning no
   longer reaches the console for indices that are simply undefined.
+- Vertical cross-sections on regional meshes no longer copy the nearest edge
+  cell (in the lateral-boundary zone) into path points that lie beyond the
+  domain; those points are blank. The test adapts to the local mesh spacing.
+- The single-profile height axis of a cross-section reads `zgrid`, which has
+  no `Time` dimension (selecting `Time` on it used to fail silently and drop to
+  the standard atmosphere), and uses the domain-mean profile instead of the
+  column of cell 0, matching the domain-mean pressure axis.
+- Batch cross-sections resolve the vertical levels once only for model levels;
+  pressure levels are no longer frozen at the first time step.
+- The cross-section path-neighbour cache evicts the least recently used entry
+  (64 entries) instead of clearing all eight entries when full, so loops over
+  many paths no longer rebuild the KD-tree on every call.
+- Cross-section unit conversion starts from the variable's `units` attribute
+  when the file declares one (the registry is the fallback), so fields already
+  stored in display units are not converted twice.
 
 ## [1.0.0] - 2026-06-12
 

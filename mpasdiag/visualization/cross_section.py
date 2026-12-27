@@ -17,6 +17,7 @@ Version: 1.0.0
 # Load necessary libraries
 import os
 import time
+from collections import OrderedDict
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -39,6 +40,7 @@ from ..processing.utils_datetime import MPASDateTimeUtils
 from ..processing.utils_metadata import MPASFileMetadata
 from ..processing.utils_logger import get_logger
 from ..processing.utils_validator import DataValidator
+from ..processing.utils_path import safe_plot_text
 
 logger = get_logger(__name__)
 
@@ -58,8 +60,9 @@ _WIND_VARS = (
     "v10",
 )
 
-_PATH_NEIGHBOR_CACHE: Dict[Any, np.ndarray] = {}
-_PATH_NEIGHBOR_CACHE_MAX = 8
+# Least-recently-used cache of path neighbour indices, large enough for loops over many paths
+_PATH_NEIGHBOR_CACHE: "OrderedDict[Any, np.ndarray]" = OrderedDict()
+_PATH_NEIGHBOR_CACHE_MAX = 64
 
 
 def _path_neighbor_fingerprint(
@@ -190,6 +193,7 @@ class MPASVerticalCrossSectionPlotter(MPASVisualizer):
         self: "MPASVerticalCrossSectionPlotter",
         data_values: Union[np.ndarray, xr.DataArray, float],
         var_name: str,
+        source_units: Optional[str] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         """
         This internal method performs unit conversion and physical clipping on the data values for the specified variable. It retrieves the original units from the variable metadata and determines the appropriate display units using the UnitConverter utility. If a conversion is needed, it applies the conversion to the data values and updates the metadata accordingly (potential temperature is deliberately kept in kelvin). Additionally, if the variable is identified as a moisture variable (e.g., specific humidity, mixing ratio), it checks for any negative values in the data, which are physically invalid, and clips them to zero while issuing a warning with the count of negative values and their range. This method ensures that the data values are in the correct units for display and that any physically unrealistic values are handled appropriately before plotting. Accepts np.ndarray, xr.DataArray, or float as input for data_values.
@@ -207,7 +211,8 @@ class MPASVerticalCrossSectionPlotter(MPASVisualizer):
             data_values = np.asarray(data_values)
         try:
             metadata = MPASFileMetadata.get_variable_metadata(var_name)
-            original_units = metadata.get("units", "")
+            # Convert from the units the file declares when known; the registry is only a fallback
+            original_units = source_units or metadata.get("units", "")
             display_units = UnitConverter.get_display_units(var_name, original_units)
 
             # Keep potential temperature in kelvin; only the other temperature variables are shown in degrees Celsius
@@ -232,6 +237,8 @@ class MPASVerticalCrossSectionPlotter(MPASVisualizer):
                     display_units,
                 )
             else:
+                if original_units:
+                    metadata["units"] = original_units
                 logger.debug(
                     "No unit conversion needed for %s (units: %s)",
                     var_name,
@@ -240,6 +247,10 @@ class MPASVerticalCrossSectionPlotter(MPASVisualizer):
         except Exception as e:
             logger.warning("Unit conversion failed for %s: %s", var_name, e)
             metadata = {"units": "", "long_name": var_name}
+
+        if source_units:
+            # File-derived text: sanitize before it reaches the colorbar label
+            metadata["units"] = safe_plot_text(metadata.get("units", ""))
 
         moisture_vars = [
             "q2",
@@ -914,7 +925,9 @@ class MPASVerticalCrossSectionPlotter(MPASVisualizer):
         )
         data_values = cross_section_data["data_values"]
 
-        data_values, metadata = self._convert_and_clip_data(data_values, var_name)
+        data_values, metadata = self._convert_and_clip_data(
+            data_values, var_name, self._source_units(mpas_3d_processor, var_name)
+        )
 
         desired_display = (
             display_vertical if display_vertical is not None else vertical_coord
@@ -1481,6 +1494,19 @@ class MPASVerticalCrossSectionPlotter(MPASVisualizer):
                 phase.get("interpolate", 0.0) + precompute_elapsed + gather_elapsed
             )
 
+        # On a regional mesh, path points beyond the domain would otherwise take the nearest edge cell's value
+        offmesh = self._offmesh_mask(
+            lon_coords, lat_coords, path_lons, path_lats, path_indices
+        )
+
+        if offmesh.any():
+            logger.debug(
+                "%d of %d path points lie off the mesh; set to NaN",
+                int(offmesh.sum()),
+                offmesh.size,
+            )
+            cross_section_data[:, offmesh] = np.nan
+
         valid_mask = ~np.isnan(cross_section_data)
 
         if np.any(valid_mask):
@@ -1865,6 +1891,7 @@ class MPASVerticalCrossSectionPlotter(MPASVisualizer):
         cached = _PATH_NEIGHBOR_CACHE.get(cache_key)
 
         if cached is not None:
+            _PATH_NEIGHBOR_CACHE.move_to_end(cache_key)
             return cached
 
         grid_lat_r = np.radians(grid_lats_flat)
@@ -1896,8 +1923,8 @@ class MPASVerticalCrossSectionPlotter(MPASVisualizer):
         if neighbors.ndim == 1:
             neighbors = neighbors[:, np.newaxis]
 
-        if len(_PATH_NEIGHBOR_CACHE) >= _PATH_NEIGHBOR_CACHE_MAX:
-            _PATH_NEIGHBOR_CACHE.clear()
+        while len(_PATH_NEIGHBOR_CACHE) >= _PATH_NEIGHBOR_CACHE_MAX:
+            _PATH_NEIGHBOR_CACHE.popitem(last=False)
 
         _PATH_NEIGHBOR_CACHE[cache_key] = neighbors
 
@@ -2035,6 +2062,109 @@ class MPASVerticalCrossSectionPlotter(MPASVisualizer):
             var_lower, var_name, data_min, data_max, data_range
         )
 
+    @staticmethod
+    def _source_units(mpas_3d_processor: Any, var_name: str) -> Optional[str]:
+        """
+        This helper returns the units attribute of a variable in the processor's loaded dataset, so unit conversion starts from what the file declares rather than from the variable registry, or None when the attribute is missing or not a string.
+
+        Parameters:
+            mpas_3d_processor (Any): MPAS3DProcessor instance with a loaded dataset.
+            var_name (str): Name of the variable.
+
+        Returns:
+            Optional[str]: The variable's units attribute, or None.
+        """
+        try:
+            units = mpas_3d_processor.dataset[var_name].attrs.get("units")
+        except Exception:
+            return None
+        return units if isinstance(units, str) and units.strip() else None
+
+    @staticmethod
+    def _offmesh_mask(
+        grid_lons: np.ndarray,
+        grid_lats: np.ndarray,
+        path_lons: np.ndarray,
+        path_lats: np.ndarray,
+        path_neighbors: Optional[np.ndarray],
+    ) -> np.ndarray:
+        """
+        This helper flags path points that lie off the mesh. On a regional mesh the nearest-cell search would otherwise give such points the value of the nearest edge cell, which lies in the lateral-boundary zone. A point is off the mesh when it is farther from its nearest cell centre than that cell is from the second-nearest one, a threshold that adapts to the local mesh spacing (inside a hexagonal mesh the distance is at most about 0.58 of the spacing).
+
+        Parameters:
+            grid_lons (np.ndarray): Cell-centre longitudes in degrees.
+            grid_lats (np.ndarray): Cell-centre latitudes in degrees.
+            path_lons (np.ndarray): Path longitudes in degrees.
+            path_lats (np.ndarray): Path latitudes in degrees.
+            path_neighbors (Optional[np.ndarray]): Distance-sorted neighbour indices for each path point, shape (n_points, k), from _precompute_path_indices.
+
+        Returns:
+            np.ndarray: Boolean array (n_points,), True where the path point is off the mesh.
+        """
+        n_points = int(np.asarray(path_lons).size)
+        mask: np.ndarray = np.zeros(n_points, dtype=bool)
+
+        if path_neighbors is None:
+            return mask
+
+        neighbors = np.asarray(path_neighbors)
+
+        if (
+            neighbors.ndim != 2
+            or neighbors.shape[1] < 2
+            or neighbors.shape[0] != n_points
+        ):
+            return mask
+
+        def _unit_vectors(lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
+            lon_r = np.radians(np.asarray(lon, dtype=float).ravel())
+            lat_r = np.radians(np.asarray(lat, dtype=float).ravel())
+            return cast(
+                np.ndarray,
+                np.column_stack(
+                    [
+                        np.cos(lat_r) * np.cos(lon_r),
+                        np.cos(lat_r) * np.sin(lon_r),
+                        np.sin(lat_r),
+                    ]
+                ),
+            )
+
+        glon = np.asarray(grid_lons).ravel()
+        glat = np.asarray(grid_lats).ravel()
+        point = _unit_vectors(path_lons, path_lats)
+        nearest = _unit_vectors(glon[neighbors[:, 0]], glat[neighbors[:, 0]])
+        second = _unit_vectors(glon[neighbors[:, 1]], glat[neighbors[:, 1]])
+        distance = np.linalg.norm(point - nearest, axis=1)
+        spacing = np.linalg.norm(second - nearest, axis=1)
+
+        return cast(np.ndarray, (spacing > 0) & (distance > spacing))
+
+    @staticmethod
+    def _mean_height_profile(data_array: xr.DataArray, time_index: int) -> np.ndarray:
+        """
+        This helper reduces a height field such as zgrid to one profile for the single-profile vertical axis. It selects a time only when the field has a time dimension (zgrid is fixed in time, so selecting Time on it used to fail and the height was silently dropped) and averages over all cells, consistent with the domain-mean pressure profile used for that axis, rather than taking the column of cell 0.
+
+        Parameters:
+            data_array (xr.DataArray): Height field, e.g. zgrid(nCells, nVertLevelsP1).
+            time_index (int): Time index used when the field has a time dimension.
+
+        Returns:
+            np.ndarray: One height value per level.
+        """
+        for tdim in ("Time", "time"):
+            if tdim in data_array.dims:
+                data_array = data_array.isel(
+                    {tdim: min(time_index, data_array.sizes[tdim] - 1)}
+                )
+
+        spatial = [d for d in ("nCells", "n_face") if d in data_array.dims]
+
+        if spatial:
+            data_array = data_array.mean(dim=spatial)
+
+        return cast(np.ndarray, np.asarray(data_array.values, dtype=float).ravel())
+
     def _extract_height_from_dataset(
         self: "MPASVerticalCrossSectionPlotter",
         mpas_3d_processor: "MPAS3DProcessor",
@@ -2059,7 +2189,7 @@ class MPASVerticalCrossSectionPlotter(MPASVisualizer):
             dataset = mpas_3d_processor.dataset
 
             if dataset is not None and var_name in dataset.data_vars:
-                height_data = dataset[var_name].isel(Time=time_index, nCells=0).values
+                height_data = self._mean_height_profile(dataset[var_name], time_index)
             elif (
                 hasattr(mpas_3d_processor, "grid_file") and mpas_3d_processor.grid_file
             ):
@@ -2118,7 +2248,9 @@ class MPASVerticalCrossSectionPlotter(MPASVisualizer):
                         )
                         vert = [d for d in picked.dims if d != "path"][0]
                         return cast(np.ndarray, picked.transpose("path", vert).values)
-                    return cast(np.ndarray, grid_ds[var_name].isel(nCells=0).values)
+                    return MPASVerticalCrossSectionPlotter._mean_height_profile(
+                        grid_ds[var_name], 0
+                    )
         except Exception:
             pass
         return None
@@ -3215,15 +3347,17 @@ class MPASVerticalCrossSectionPlotter(MPASVisualizer):
 
         precomputed_levels: Optional[Tuple[np.ndarray, str]] = None
 
-        try:
-            batch_levels, batch_coord = self._resolve_vertical_levels(
-                mpas_3d_processor, var_name, vertical_coord, 0
-            )
-            precomputed_levels = (np.asarray(batch_levels), batch_coord)
-        except Exception as e:
-            logger.warning(
-                "Could not resolve vertical levels once for the batch: %s", e
-            )
+        # Only model-level indices are the same at every time; pressure levels change with time
+        if vertical_coord == "modlev":
+            try:
+                batch_levels, batch_coord = self._resolve_vertical_levels(
+                    mpas_3d_processor, var_name, vertical_coord, 0
+                )
+                precomputed_levels = (np.asarray(batch_levels), batch_coord)
+            except Exception as e:
+                logger.warning(
+                    "Could not resolve vertical levels once for the batch: %s", e
+                )
 
         for time_idx in range(total_times):
             try:
